@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "Please cite the forthcoming journal article for the MATF methodology and this software metadata for the implementation."
+type: software
+repository-code: "https://github.com/ArturSepp/FactorModels"
+url: "https://github.com/ArturSepp/FactorModels"
+title: "factormodels: Factor construction, GLS premia, capital market assumptions and factor covariance estimation"
+authors:
+  - family-names: Sepp
+    given-names: Artur
+    orcid: "https://orcid.org/0000-0002-7038-1748"
+license: MIT
+version: 0.8.0.post2
+date-released: "2026-12-21"
+keywords:
+  - MATF
+  - multi-asset
+  - tradable-factors
+  - factor-models
+  - generalized-least-squares
+  - covariance-estimation
+  - capital-market-assumptions
+preferred-citation:
+  type: article
+  title: "Capital Market Assumptions and Strategic Asset Allocation Using Multi-Asset Tradable Factors"
+  authors:
+    - family-names: Sepp
+      given-names: Artur
+      orcid: "https://orcid.org/0000-0002-7038-1748"
+    - family-names: Hansen
+      given-names: Emilie H.
+    - family-names: Kastenholz
+      given-names: Mika
+  year: 2027
+  journal: "The Journal of Portfolio Management"
+  url: "https://ssrn.com/abstract=6785958"
+  notes: "Forthcoming. Supplement DOI 10.2139/ssrn.6785958."

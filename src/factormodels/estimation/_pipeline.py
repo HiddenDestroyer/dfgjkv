@@ -1,0 +1,682 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+"""Internal cadence orchestration extracted from OptimalPortfolios.
+
+FactorLasso owns fitting, clustering and covariance containers; QIS supplies
+return preparation and EWMA kernels. Public cutoff/configuration/result contracts
+are implemented in :mod:`factormodels.estimation`. These implementation
+details are not compatibility entry points.
+
+Purpose: Orchestrate native-cadence fits and annual covariance assembly in their original order.
+Inputs: Observed factor prices, per-cadence asset returns, FL configuration and output schedule.
+Outputs: _FactorCovarPipeline produces current or rolling FL intermediates for FM materialisation.
+Units: B is in native coordinates; F, residual variances and intercepts are annualised by cadence.
+Conditioning: Preserve ordered fits, residual scaling and cutoff semantics; frequency, clustering and residual
+    stages are separate.
+Ownership: FM orchestrates; FL owns estimation and covariance containers, QIS owns return and covariance kernels.
+"""
+
+from __future__ import annotations
+
+
+import numpy as np
+import pandas as pd
+import qis as qis
+from typing import Union, Optional, Dict, Any, List
+from dataclasses import dataclass
+
+from factormodels.estimation._frequency import _fit_lasso_frequency, _model_for_frequency
+from factormodels.estimation._clustering import _current_cluster_inputs, _rolling_cluster_paths
+from factormodels.estimation._residuals import (
+    _validate_residual_type,
+    _prepare_residual_correlation,
+    _reuse_residual_correlation,
+)
+from factormodels.estimation._preparation import estimate_factor_covariance
+from factorlasso import (
+    CurrentFactorCovarData,
+    LassoModel,
+    LassoModelType,
+    RollingFactorCovarData,
+    VarianceColumns,
+)
+
+
+__all__ = []
+
+
+@dataclass
+class _FactorCovarPipeline:
+    """Configure sparse factor fitting and annual covariance assembly.
+
+    QIS estimates factor covariance; FactorLasso estimates loadings and residual
+    variation. These private methods retain diagnostics, clusters and residual
+    histories in temporary FL containers. The public estimator owns input cutoff
+    validation, configuration copies and completed-result materialisation.
+
+    An ordinary current fit uses supplied histories even when estimation_date
+    is earlier. Rolling methods slice inputs through each output date. Optional
+    factor references also impose a current-fit cutoff; smoothing alone does
+    not make the final current regression truncate its inputs.
+
+    Attributes:
+        rebalancing_freq: Inherited calendar frequency for rolling estimation,
+            default 'QE'; separate from return sampling and regression spans.
+        lasso_model: FactorLasso fit configuration. Required for fitting; None permits
+            construction only when factor references are disabled. Fits update this
+            model's state, leaving the final cadence's fit attached.
+        factor_returns_freq: Factor-covariance return cadence, default 'W-WED'.
+            Regression factor returns instead follow each asset-return bucket.
+        factor_covar_span: EWMA span in factor-covariance return observations,
+            default 52; not a half-life or hard lookback.
+        is_apply_vol_normalised_returns: Select the normalized-return QIS kernel for
+            internally estimated factor covariance. No identity shrinkage is applied.
+        include_factors_in_clustering: Add factor returns as clustering references
+            for HCGL/FCGL. References are excluded from response fitting, pooled signs,
+            group sizes, residuals and asset covariance. Explicit partitions take
+            precedence; reported trees retain the induced asset merge heights. Enabling
+            requires an HCGL or FCGL lasso_model, checked at construction.
+        factor_clustering_freqs: Optional nonempty sequence of asset-return cadences
+            receiving references when enabled. None includes every cadence.
+        residual_type: 'orthogonal' (default diagonal), 'empirical', 'shrinkage', 'exposure_cluster',
+            or 'residual_cluster'. All nonorthogonal choices use the same prepared
+            common-period correlation scaled by current MATF residual standard deviations.
+            Cluster choices use signed within-cluster means and zero between clusters;
+            exposure_cluster requires fitted cluster labels. Residual clustering uses
+            Ward/1-rho with cutoff fraction 0.6 in FactorLasso.
+        residual_covar_freq: Common residual grid, default lowest native frequency.
+            Only complete nested log-return periods can be summed; no extrapolation.
+        residual_covar_span: EWMA span in common observations; None uses the lowest
+            bucket's beta span, converting decay if an explicitly coarser grid is chosen.
+        residual_corr_weight: Empirical correlation retention in [0, 1], default 1.
+            Separate from residual_var_weight, which scales the entire residual risk block.
+        reg_lambda_freq_dict: Optional fixed penalty per asset-return cadence, replacing
+            lasso_model.reg_lambda in that cadence's fit, current or rolling; the model's
+            scalar value is restored afterwards. Checked at fit time, not at construction:
+            every fitted cadence needs an entry (else KeyError) and values must be finite
+            and nonnegative (else ValueError). Values are not rescaled as histories grow.
+            None, the default, keeps the scalar penalty for every cadence.
+        factor_return_types: Optional complete mapping from factor name to QIS ReturnTypes.
+            Omitted defaults to LOG. DIFFERENCE retains raw point units in regression,
+            factor-reference clustering and covariance. Asset returns are unaffected.
+
+    """
+
+    rebalancing_freq: str = "QE"
+    lasso_model: Optional[LassoModel] = None
+    factor_returns_freq: str = "W-WED"
+    factor_covar_span: int = 52
+    is_apply_vol_normalised_returns: bool = False
+    include_factors_in_clustering: bool = False
+    factor_clustering_freqs: Optional[List[str]] = None
+    residual_type: str = "orthogonal"
+    residual_covar_freq: Optional[str] = None
+    residual_covar_span: Optional[float] = None
+    residual_corr_weight: float = 1.0
+    # Fixed penalties by native response cadence; None preserves the scalar model setting.
+    reg_lambda_freq_dict: Optional[Dict[str, float]] = None
+    factor_return_types: Optional[dict] = None
+
+    def __post_init__(self) -> None:
+        """Validate factor-reference configuration at construction.
+
+        This validates the opt-in reference fields, not complete fit readiness.
+
+        Raises:
+            TypeError: If include_factors_in_clustering is not a bool.
+            ValueError: If factor_clustering_freqs is not a nonempty list/tuple of
+                nonempty strings, or enabled references lack an HCGL/FCGL model.
+        """
+        _validate_residual_type(self.residual_type)
+        if not np.isfinite(self.residual_corr_weight) or not 0 <= self.residual_corr_weight <= 1:
+            raise ValueError("residual_corr_weight must be finite and in [0, 1]")
+        if self.residual_type == "orthogonal" and self.residual_corr_weight != 1.0:
+            raise ValueError("residual_corr_weight applies only to empirical residuals")
+        if not isinstance(self.include_factors_in_clustering, bool):
+            raise TypeError("include_factors_in_clustering must be a bool")
+        if self.factor_clustering_freqs is not None and (
+            not isinstance(self.factor_clustering_freqs, (list, tuple))
+            or not self.factor_clustering_freqs
+            or not all(isinstance(freq, str) and freq for freq in self.factor_clustering_freqs)
+        ):
+            raise ValueError("factor_clustering_freqs must be a non-empty sequence of frequency names")
+        if self.include_factors_in_clustering and (
+            self.lasso_model is None
+            or self.lasso_model.model_type
+            not in (
+                LassoModelType.HIERARCHICAL_CLUSTER_GROUP_LASSO,
+                LassoModelType.FACTOR_CLUSTER_GROUP_LASSO,
+            )
+        ):
+            raise ValueError("factor clustering references require HCGL or FCGL")
+
+    def _use_factor_references(self, freq: str) -> bool:
+        """Check whether factor references are enabled for one response cadence.
+
+        Args:
+            freq: Asset-return cadence code.
+
+        Returns:
+            True when references are enabled and the cadence is selected, or when
+            the enabled configuration has no cadence restriction.
+        """
+        return self.include_factors_in_clustering and (
+            self.factor_clustering_freqs is None or freq in self.factor_clustering_freqs
+        )
+
+    # ── Shared interface (CovarEstimator) ────────────────────────────────
+
+    # ── Factor-model-specific API ────────────────────────────────────────
+
+    def fit_current_factor_covars(
+        self,
+        risk_factor_prices: pd.DataFrame,
+        asset_returns_dict: Dict[str, pd.DataFrame],
+        assets: Union[List[str], pd.Index] = None,
+        x_covar: Optional[pd.DataFrame] = None,
+        estimation_date: Optional[pd.Timestamp] = None,
+        precomputed_clusters: Optional[Dict[str, pd.Series]] = None,
+        precomputed_linkages: Optional[Dict[str, np.ndarray]] = None,
+        precomputed_cutoffs: Optional[Dict[str, float]] = None,
+    ) -> CurrentFactorCovarData:
+        """Fit a current factor decomposition and retain its diagnostics.
+
+        With factor references disabled and orthogonal residuals, estimation_date
+        labels the result and
+        sets any rebuilt smoother's final date; it does not truncate the final
+        regression inputs or the internally estimated factor covariance. Slice
+        factor prices and every return bucket before historical current fits.
+
+        With factor references or empirical residuals enabled, truncate histories through
+        estimation_date, defaulting to the latest last-return date across buckets.
+        A supplied x_covar is still used unchanged and must respect that cutoff.
+
+        Without explicit partitions, active smoothing rebuilds the clustering path
+        from the configured warm-up position through the endpoint. Factor references
+        are added only for selected cadences. The original LassoModel retains the
+        last cadence's fitted state.
+
+        Args:
+            risk_factor_prices: Ordered date-by-factor prices for covariance and fits.
+            asset_returns_dict: Frequency-code-to-log-return-panel mapping, with each
+                asset in exactly one cadence bucket.
+            assets: Optional ordered output universe. The helper zero-fills missing
+                fitted statistics instead of requiring a strict subset of fitted assets.
+            x_covar: Optional annual factor covariance, already aligned in factor units
+                and axis order. None estimates it from the supplied factor-price history.
+            estimation_date: Result date and clustering endpoint, with the cutoff
+                qualification above. Without a rebuilt path, None defaults in the
+                helper to the first bucket's last date.
+            precomputed_clusters: Optional cadence-to-membership map. Explicit
+                memberships override automatic partition construction for supplied
+                cadences and retain the configured model's penalty semantics.
+            precomputed_linkages: Matching cadence-to-SciPy-linkage map for supplied
+                memberships; used to preserve reference dendrograms.
+            precomputed_cutoffs: Matching cadence-to-cut-distance map. Supply all three
+                precomputed maps together; omitted cadence keys fit their own clusters.
+
+        Returns:
+            FactorLasso CurrentFactorCovarData with annual covariance/variance
+            components, asset-by-factor betas, diagnostics and clustering metadata.
+            Its residual panel is annual-scaled by cadence and excludes factor
+            contributions without subtracting the fitted intercept.
+        """
+        if self.include_factors_in_clustering or self.residual_type != "orthogonal":
+            estimation_date = estimation_date or max(returns.index[-1] for returns in asset_returns_dict.values())
+            risk_factor_prices = risk_factor_prices.loc[:estimation_date]
+            asset_returns_dict = {freq: returns.loc[:estimation_date] for freq, returns in asset_returns_dict.items()}
+        estimation_date, precomputed_clusters, precomputed_linkages, precomputed_cutoffs = _current_cluster_inputs(
+            risk_factor_prices,
+            asset_returns_dict,
+            self.lasso_model,
+            estimation_date,
+            self.rebalancing_freq,
+            self.include_factors_in_clustering,
+            self._use_factor_references,
+            self.factor_return_types,
+            precomputed_clusters,
+            precomputed_linkages,
+            precomputed_cutoffs,
+        )
+
+        residual_options = (
+            {
+                "residual_type": self.residual_type,
+                "residual_covar_freq": self.residual_covar_freq,
+                "residual_covar_span": self.residual_covar_span,
+            }
+            if self.residual_type != "orthogonal"
+            else {}
+        )
+        if self.reg_lambda_freq_dict is not None:
+            residual_options["reg_lambda_freq_dict"] = self.reg_lambda_freq_dict
+        factor_covar_data = _estimate_factor_covar_data(
+            factor_return_types=self.factor_return_types,
+            risk_factor_prices=risk_factor_prices,
+            asset_returns_dict=asset_returns_dict,
+            assets=assets,
+            lasso_model=self.lasso_model,
+            x_covar=x_covar,
+            factor_returns_freq=self.factor_returns_freq,
+            factor_covar_span=self.factor_covar_span,
+            is_apply_vol_normalised_returns=self.is_apply_vol_normalised_returns,
+            estimation_date=estimation_date,
+            precomputed_clusters=precomputed_clusters,
+            precomputed_linkages=precomputed_linkages,
+            precomputed_cutoffs=precomputed_cutoffs,
+            **residual_options,
+        )
+        return factor_covar_data
+
+    def fit_rolling_factor_covars(
+        self,
+        risk_factor_prices: pd.DataFrame,
+        asset_returns_dict: Dict[str, pd.DataFrame],
+        time_period: qis.TimePeriod,
+        assets: Union[List[str], pd.Index] = None,
+        rebalancing_freq: Optional[str] = None,
+    ) -> RollingFactorCovarData:
+        """Fit factor decompositions using expanding histories at calendar dates.
+
+        The QIS schedule uses the effective rebalancing frequency without adding
+        off-grid period endpoints. Before each fit, factor prices and every
+        asset-return bucket are sliced through that date; history before the period
+        start remains available.
+
+        An active smoother or enabled factor references first builds cluster paths
+        over the same schedule through FactorLasso. Those per-date partitions are
+        injected into the configured model fits. Supplied observation dates must
+        reflect when data was available; the schedule cannot establish that.
+
+        Args:
+            risk_factor_prices: Ordered date-by-factor total-return prices.
+            asset_returns_dict: Frequency-code-to-log-return-panel mapping, with
+                nonoverlapping asset buckets.
+            time_period: Calendar period for output dates, separate from fit histories.
+            assets: Optional ordered output universe at every date.
+            rebalancing_freq: Output-frequency override; None uses self.rebalancing_freq.
+
+        Returns:
+            FactorLasso RollingFactorCovarData mapping each scheduled date to its
+            decomposition. The estimator's model retains the final cadence/date fit.
+
+        Raises:
+            ValueError: If a bucket has fewer rows than the configured warmup_period
+                at a fit date, or a configured reclustering cadence is not coarser
+                than the effective output cadence. The row-count check is not a
+                per-asset completeness or eligibility test.
+        """
+        effective_rebalancing_freq = rebalancing_freq or self.rebalancing_freq
+        rebalancing_schedule = qis.generate_dates_schedule(
+            time_period=time_period, freq=effective_rebalancing_freq, include_start_date=False, include_end_date=False
+        )
+        rolling_clusters_by_freq = _rolling_cluster_paths(
+            risk_factor_prices,
+            asset_returns_dict,
+            self.lasso_model,
+            rebalancing_schedule,
+            effective_rebalancing_freq,
+            self.include_factors_in_clustering,
+            self._use_factor_references,
+            self.factor_return_types,
+        )
+
+        covar_datas: Dict[pd.Timestamp, CurrentFactorCovarData] = {}
+        previous_residual = None
+        for estimation_date in rebalancing_schedule:
+            # Expanding window: use all data up to estimation date
+            asset_returns_dict_upto_date = {}
+            for freq, returns in asset_returns_dict.items():
+                return_t = returns.loc[:estimation_date]
+                if len(return_t.index) < self.lasso_model.warmup_period:
+                    raise ValueError(
+                        f"too early time_period.start={time_period.start} for return {returns.index}: increase start"
+                    )
+                asset_returns_dict_upto_date[freq] = return_t
+
+            cluster_kwargs = {}
+            if rolling_clusters_by_freq is not None:
+                cluster_kwargs = {
+                    "precomputed_clusters": {
+                        freq: data.clusters[estimation_date] for freq, data in rolling_clusters_by_freq.items()
+                    },
+                    "precomputed_linkages": {
+                        freq: data.linkages[estimation_date] for freq, data in rolling_clusters_by_freq.items()
+                    },
+                    "precomputed_cutoffs": {
+                        freq: data.cutoffs[estimation_date] for freq, data in rolling_clusters_by_freq.items()
+                    },
+                }
+
+            covar_datas[estimation_date] = self.fit_current_factor_covars(
+                risk_factor_prices=risk_factor_prices.loc[:estimation_date],
+                asset_returns_dict=asset_returns_dict_upto_date,
+                assets=assets,
+                estimation_date=estimation_date,
+                **cluster_kwargs,
+            )
+            if self.residual_type != "orthogonal":
+                covar_datas[estimation_date], previous_residual = _reuse_residual_correlation(
+                    covar_datas[estimation_date],
+                    previous_residual,
+                )
+
+        return RollingFactorCovarData(data=covar_datas)
+
+
+def _estimate_factor_covar_data(
+    risk_factor_prices: pd.DataFrame,
+    asset_returns_dict: Dict[str, pd.DataFrame],
+    lasso_model: LassoModel,
+    assets: Union[List[str], pd.Index] = None,
+    x_covar: pd.DataFrame = None,
+    factor_returns_freq: str = "W-WED",
+    factor_covar_span: int = 52,
+    is_apply_vol_normalised_returns: bool = False,
+    estimation_date: pd.Timestamp = None,
+    verbose: bool = False,
+    precomputed_clusters: Optional[Dict[str, pd.Series]] = None,
+    precomputed_linkages: Optional[Dict[str, np.ndarray]] = None,
+    precomputed_cutoffs: Optional[Dict[str, float]] = None,
+    *,
+    factor_return_types: Optional[dict] = None,
+    residual_type: str = "orthogonal",
+    residual_covar_freq: Optional[str] = None,
+    residual_covar_span: Optional[float] = None,
+    reg_lambda_freq_dict: Optional[Dict[str, float]] = None,
+) -> CurrentFactorCovarData:
+    """Assemble current factor covariance data from supplied return histories.
+
+    For each asset-return cadence, align factor prices by historical
+    forward-filling, form log returns, and fit the supplied FactorLasso model.
+    The original model is updated in place and retains the final bucket's fit.
+    In the default orthogonal mode, estimation_date is metadata only; truncate
+    inputs explicitly for a historical fit. Empirical mode truncates at that date
+    before fitting and preparing residual covariance.
+
+    Internal factor covariance always uses demean=True and is annualized from
+    factor_returns_freq. Regression mean adjustment belongs to LassoModel.
+    Asset variances, intercepts and stored residual series are multiplied by
+    their bucket's annualization factor; betas and R-squared are not.
+    Stored residuals are asset returns minus the fitted factor contribution,
+    without intercept subtraction. Annual scaling does not aggregate those
+    observations into realized annual returns.
+
+    Cluster IDs and linkage merge-step labels are frequency-prefixed; cutoffs
+    are indexed by cadence. FactorLasso owns the resulting data container and
+    the methods that assemble asset covariance from its components.
+
+    Args:
+        risk_factor_prices: Ordered date-by-factor total-return prices.
+        asset_returns_dict: Nonempty mapping from return-frequency codes to
+            date-by-asset log-return panels. Codes describe observation cadence,
+            not rebalancing. Each asset belongs to exactly one bucket.
+        lasso_model: Configured FactorLasso model, fitted in place for each bucket.
+            Cadence maps control regression and clustering spans where configured.
+        reg_lambda_freq_dict: Optional fixed penalty per response cadence. Every
+            fitted cadence must be present. None retains lasso_model.reg_lambda.
+            Values are not rescaled as estimation histories grow.
+        assets: Optional ordered asset universe for output alignment. Missing
+            fitted rows receive zero betas and zero variance/alpha/R-squared
+            statistics; cluster/sign entries remain NaN.
+        x_covar: Optional square annual factor covariance used without rescaling.
+            Both axes must use consistent factor labels and order.
+        factor_returns_freq: Return cadence for internally estimated factor
+            covariance, default 'W-WED'; regression factors follow each bucket.
+        factor_covar_span: EWMA span in factor-covariance return observations,
+            default 52; not a half-life or hard lookback.
+        is_apply_vol_normalised_returns: Use the normalized-return QIS kernel for
+            internal factor covariance. Ignored when x_covar is supplied.
+        estimation_date: In orthogonal mode, a metadata label defaulting to the first
+            bucket's last date. Empirical mode uses this as an input cutoff, defaulting
+            to the latest last-return date across buckets.
+        verbose: Whether to print solver diagnostics.
+        precomputed_clusters: Optional cadence-to-membership map. Matching keys
+            supply external partitions while retaining the configured model and
+            penalty semantics; missing keys use the model's own clustering.
+        precomputed_linkages: Matching linkage arrays for supplied memberships.
+            Must be provided together with both other precomputed maps.
+        precomputed_cutoffs: Matching dendrogram cut distances for supplied
+            memberships; all three maps must be supplied together or all be None.
+        residual_type: 'orthogonal' (default), 'empirical', 'shrinkage', 'exposure_cluster', or
+            'residual_cluster'. Every nonorthogonal choice attaches a
+            prepared dimensionless correlation, with no factor-residual cross term.
+        residual_covar_freq: Common residual grid; None selects the lowest native
+            frequency. Raw log residuals are summed only over complete nested periods.
+        residual_covar_span: EWMA span in common periods; None derives it from the
+            lowest-frequency bucket's beta configuration. Retrieval needs no span/scale.
+
+    Returns:
+        FactorLasso CurrentFactorCovarData. Betas use asset rows and factor
+        columns; variance/alpha statistics are annualized and R-squared is filled
+        then clipped below at zero. Residuals keep structural NaNs across cadence
+        grids; with an explicit assets universe, entirely missing residual columns
+        become zero. Optional derived-sign NaNs retain their unconstrained meaning.
+
+    Raises:
+        ValueError: If only some precomputed maps are supplied, or a supplied
+            membership panel lacks an assignment for a fitted asset.
+        KeyError: If a required cadence span, linkage or cutoff entry is missing.
+    """
+    if reg_lambda_freq_dict is not None:
+        if any(not np.isfinite(value) or value < 0 for value in reg_lambda_freq_dict.values()):
+            raise ValueError("cadence penalties must be finite and nonnegative")
+        missing = set(asset_returns_dict) - set(reg_lambda_freq_dict)
+        if missing:
+            raise KeyError(f"no reg_lambda for cadence(s): {sorted(missing)}")
+    _validate_residual_type(residual_type)
+    if residual_type != "orthogonal":
+        estimation_date = estimation_date or max(data.index[-1] for data in asset_returns_dict.values())
+        risk_factor_prices = risk_factor_prices.loc[:estimation_date]
+        asset_returns_dict = {freq: data.loc[:estimation_date] for freq, data in asset_returns_dict.items()}
+    # Validate precomputed cluster inputs: either all three or none.
+    # Partial supply would produce inconsistent CurrentFactorCovarData
+    # (e.g. clusters without linkage/cutoff for dendrogram rendering).
+    _pc_provided = [p is not None for p in (precomputed_clusters, precomputed_linkages, precomputed_cutoffs)]
+    if any(_pc_provided) and not all(_pc_provided):
+        raise ValueError(
+            "precomputed_clusters, precomputed_linkages, and precomputed_cutoffs "
+            "must all be provided together, or all be None. Received: "
+            f"clusters={'yes' if _pc_provided[0] else 'no'}, "
+            f"linkages={'yes' if _pc_provided[1] else 'no'}, "
+            f"cutoffs={'yes' if _pc_provided[2] else 'no'}."
+        )
+
+    # 1. compute x-factors ewm covar at rebalancing freq
+    if x_covar is None:
+        x_covar = estimate_factor_covariance(
+            prices=risk_factor_prices,
+            returns_freq=factor_returns_freq,
+            demean=True,
+            span=factor_covar_span,
+            is_apply_vol_normalised_returns=is_apply_vol_normalised_returns,
+            apply_an_factor=False,
+            factor_return_types=factor_return_types,
+        )
+        factor_scale_an = qis.get_annualisation_conversion_factor(from_freq=factor_returns_freq, to_freq="YE")
+        x_covar *= factor_scale_an
+
+    # 2. estimate betas and diagnostics per frequency
+    frequency_results = {
+        freq: _fit_lasso_frequency(
+            freq=freq,
+            factor_return_types=factor_return_types,
+            asset_returns=asset_returns,
+            risk_factor_prices=risk_factor_prices,
+            lasso_model=lasso_model,
+            verbose=verbose,
+            precomputed_clusters=precomputed_clusters,
+            precomputed_linkages=precomputed_linkages,
+            precomputed_cutoffs=precomputed_cutoffs,
+            **({"reg_lambda": reg_lambda_freq_dict[freq]} if reg_lambda_freq_dict is not None else {}),
+        )
+        for freq, asset_returns in asset_returns_dict.items()
+    }
+
+    # 3. annualise and merge across frequencies
+    asset_last_betas = []
+    last_ewma_vars = []
+    last_residual_vars = []
+    last_alphas = []
+    last_r2 = []
+    residuals = []
+    residual_metadata = []
+    derived_signs_list: List[pd.DataFrame] = []
+    for freq in asset_returns_dict.keys():
+        result = frequency_results[freq]
+        asset_last_betas.append(result.betas)  # (N_freq x M)
+        idio_var_scaler = qis.get_annualisation_conversion_factor(from_freq=freq, to_freq="YE")
+        last_ewma_vars.append(idio_var_scaler * result.ewma_variances)
+        last_residual_vars.append(idio_var_scaler * result.residual_variances)
+        last_alphas.append(idio_var_scaler * result.alphas)
+        last_r2.append(result.r2)
+        residuals.append(idio_var_scaler * result.residuals)
+        residual_metadata.append(
+            pd.DataFrame(
+                {
+                    "frequency": freq,
+                    "beta_span": _model_for_frequency(lasso_model, freq).span,
+                    "annualisation_factor": idio_var_scaler,
+                    "residual_scale": idio_var_scaler,
+                },
+                index=result.betas.index,
+            )
+        )
+        # derived_signs: only freqs that actually got a sign layer contribute.
+        # Unlike betas (always emitted by every freq), signs may be absent
+        # entirely if auto_sign_constraints=False and no explicit
+        # factors_beta_loading_signs was passed.
+        sub = result.derived_signs
+        if sub is not None:
+            derived_signs_list.append(sub)
+
+    # align to target asset universe
+    # betas: concat along axis=0 (rows=assets), reindex rows to target assets, columns to factors
+    asset_last_betas = pd.concat(asset_last_betas, axis=0).reindex(columns=x_covar.index).fillna(0.0)
+    last_ewma_vars = pd.concat(last_ewma_vars, axis=0).fillna(0.0)
+    last_residual_vars = pd.concat(last_residual_vars, axis=0).fillna(0.0)
+    last_alphas = pd.concat(last_alphas, axis=0).fillna(0.0)
+    last_r2 = pd.concat(last_r2, axis=0).fillna(0.0).clip(0.0, None)
+    # derived_signs: same concat+reindex pattern as betas but DO NOT
+    # fillna — NaN here means "unconstrained" (no sign requirement on
+    # this asset/factor cell), which is semantically distinct from 0
+    # ("forced zero"). Filling with 0 would silently introduce a hard
+    # constraint that was never specified. Reindex columns to the full
+    # factor universe so factor-naming stays consistent with y_betas.
+    if derived_signs_list:
+        derived_signs = pd.concat(derived_signs_list, axis=0).reindex(columns=x_covar.index)
+    else:
+        derived_signs = None
+
+    # Flatten per-freq clustering outputs into persistable pandas objects.
+    # Each asset appears in exactly one frequency bucket (freqs partition
+    # the universe), so concat along axis=0 is safe for clusters and for
+    # linkages — no overlap, no conflict. Per-freq identifiers are prefixed
+    # with the freq code so the merged objects can be split back per freq
+    # downstream (e.g. factor_covar.get_linkage_array).
+    cluster_series_list = []
+    linkage_frames = []
+    cutoff_values: Dict[str, float] = {}
+    for freq in asset_returns_dict.keys():
+        result = frequency_results[freq]
+        s = result.clusters
+        if s is not None:
+            cluster_series_list.append(s.astype(str).radd(f"{freq}:"))
+
+        L = result.linkage
+        if L is not None:
+            linkage_frames.append(
+                pd.DataFrame(
+                    L,
+                    columns=["left", "right", "distance", "n_samples"],
+                    index=pd.Index(
+                        [f"{freq}:step_{i}" for i in range(L.shape[0])],
+                        name="merge_step",
+                    ),
+                )
+            )
+
+        c = result.cutoff
+        if c is not None:
+            cutoff_values[freq] = float(c)
+
+    clusters_flat: Optional[pd.Series]
+    if cluster_series_list:
+        clusters_flat = pd.concat(cluster_series_list, axis=0)
+        clusters_flat.name = VarianceColumns.CLUSTER.value
+    else:
+        clusters_flat = None
+
+    linkages_flat: Optional[pd.DataFrame] = pd.concat(linkage_frames, axis=0) if linkage_frames else None
+
+    cutoffs_flat: Optional[pd.Series] = pd.Series(cutoff_values, name="cluster_cutoff") if cutoff_values else None
+
+    # Preserve structural NaN from frequency mismatch.
+    # When ME and QE residual frames are concat'd on axis=1, QE columns
+    # naturally get NaN on non-quarter-end months. That NaN is meaningful
+    # ("no observation"), not zero ("zero return"). Downstream pandas
+    # EWMA in CurrentFactorCovarData.estimate_alpha handles NaN correctly
+    # by carrying the previous value forward.
+    residuals = pd.concat(residuals, axis=1, sort=True)
+    if assets is not None:
+        asset_last_betas = asset_last_betas.reindex(index=assets).fillna(0.0)
+        last_ewma_vars = last_ewma_vars.reindex(index=assets).fillna(0.0)
+        last_residual_vars = last_residual_vars.reindex(index=assets).fillna(0.0)
+        last_alphas = last_alphas.reindex(index=assets).fillna(0.0)
+        last_r2 = last_r2.reindex(index=assets).fillna(0.0)
+        if clusters_flat is not None:
+            # Reindex cluster assignment to the target asset universe.
+            # Missing assets (no fit) get NaN — distinct from any valid cluster ID.
+            clusters_flat = clusters_flat.reindex(index=assets)
+        if derived_signs is not None:
+            # NO fillna — leave NaN for assets that didn't get a fit;
+            # downstream consumers distinguish "unconstrained" from
+            # "no fit" by the absence vs presence of an asset row anyway,
+            # but keeping NaN here preserves the original semantics.
+            derived_signs = derived_signs.reindex(index=assets)
+        # Reindex preserves existing NaN from frequency mismatch.
+        # Only fill columns that are *entirely* missing (assets with no
+        # fitted history at all) with zeros so downstream consumers
+        # don't see surprise all-NaN columns.
+        residuals = residuals.reindex(columns=assets)
+        _missing_cols = residuals.columns[residuals.isna().all(axis=0)]
+        if len(_missing_cols) > 0:
+            residuals.loc[:, _missing_cols] = 0.0
+
+    y_variances = pd.concat(
+        [
+            last_ewma_vars.rename(VarianceColumns.EWMA_VARIANCE.value),
+            last_residual_vars.rename(VarianceColumns.RESIDUAL_VARS.value),
+            last_alphas.rename(VarianceColumns.INSAMPLE_ALPHA.value),
+            last_r2.rename(VarianceColumns.R2.value),
+        ],
+        axis=1,
+        sort=False,
+    )
+
+    estimation_date = estimation_date or asset_returns_dict[list(asset_returns_dict.keys())[0]].index[-1]
+    cfcd_kwargs: Dict[str, Any] = dict(
+        x_covar=x_covar,
+        y_betas=asset_last_betas,
+        y_variances=y_variances,
+        clusters=clusters_flat,
+        linkages=linkages_flat,
+        cutoffs=cutoffs_flat,
+        residuals=residuals,
+        estimation_date=estimation_date,
+    )
+    if derived_signs is not None:
+        cfcd_kwargs["derived_signs"] = derived_signs
+    metadata = pd.concat(residual_metadata).reindex(asset_last_betas.index)
+    cfcd_kwargs["residual_metadata"] = metadata
+    if residual_type != "orthogonal":
+        fitted_correlation = _prepare_residual_correlation(
+            residuals,
+            metadata,
+            last_residual_vars,
+            estimation_date,
+            residual_covar_freq,
+            residual_covar_span,
+        )
+        cfcd_kwargs["residual_correlation"] = fitted_correlation
+    covar_data = CurrentFactorCovarData(**cfcd_kwargs)
+    return covar_data
